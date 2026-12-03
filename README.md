@@ -95,17 +95,21 @@ panel. They don't take the pump into remote control and leave it there.
   writes the mode and setpoint, takes the pump into remote and checks it
   runs them, copies them to the pump's own setting on the switch back to
   local, then checks the pump reads them back. It takes about half a minute.
-  Each power-up gets one try.
 - **What it won't do:** touch a pump that's in remote (something else is
   driving it over Modbus), or write with the Modbus watchdog on. Those, and
-  any check that fails, leave the change queued for the next power-up, set
-  **Last store result**, and raise a repair issue.
+  any check that fails, leave the change queued, set **Last store result**
+  and raise a repair issue. It's tried again at the next power-up, and every
+  10 minutes while the pump stays on.
 - **On/off stays as it is.** The copy includes on/off, so the store sends the
   pump's own: a running pump stays running and a stopped one is stored
   stopped.
-- **At the next power-up** it checks the setting held (a repair issue if it
-  didn't) and clears the CopyToLocal flag a MAGNA3 can leave latched after a
-  store (**CopyToLocal flag clear**).
+- **Straight after a store** it clears the CopyToLocal flag a MAGNA3 can
+  leave latched (**CopyToLocal flag clear**), retrying the same way if it
+  doesn't clear. While that flag is set, the pump's next switch back from
+  remote would store whatever the bus had set.
+- **At the next power-up**, for a pump that loses power, it checks the stored
+  setting survived (a repair issue if it didn't). It doesn't re-store it, so
+  it won't fight someone changing the pump at its panel.
 - **Setpoints are per mode.** The setpoint is a percentage of the setpoint
   range (for a MAGNA3: of head in the pressure modes, of flow in constant
   flow), so the same head is a different percentage in each mode. Changing the

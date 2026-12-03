@@ -132,28 +132,32 @@ async def test_store_while_the_pump_is_on(
 
     assert magna3.local == (3, 5807)
     assert magna3.writes[0] == (101, [4, 0, 5808])
-    assert magna3.control_writes == [3, 19, 18, 0]
+    # The store, then straight away the round trip that clears the latched flag.
+    assert magna3.control_writes == [3, 19, 18, 0, 3, 0]
     assert _state(hass, RESULT) == "stored"
     assert "copy bit after each step" in hass.states.get(RESULT).attributes["details"]
+    assert _state(hass, CLEAR) == "cleared"
+    assert "now [remote 0" in hass.states.get(CLEAR).attributes["details"]
+    assert not magna3.copy_bit
     assert _state(hass, PENDING) == STATE_OFF
     assert _state(hass, MODE) == "constant_pressure"
 
     await _poll(hass, freezer)
-    assert _state(hass, COPY_FLAG) == STATE_ON  # latched by the store
+    assert _state(hass, COPY_FLAG) == STATE_OFF
     assert _state(hass, SETPOINT) == "58.07"
 
 
-async def test_the_next_power_up_clears_the_copy_flag(
+async def test_the_next_power_up_checks_the_setting_held(
     hass: HomeAssistant,
     magna3: Magna3,
     init_integration: MockConfigEntry,
     freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
 ) -> None:
-    """At the power-up after a store, a latched CopyToLocal flag is cleared."""
+    """The power-up after a store reads the setting back and writes nothing."""
     await _select(hass, "constant_pressure")
     await _wait(hass, freezer, 6)
     assert _state(hass, RESULT) == "stored"
-    assert magna3.copy_bit
 
     await _power_off(hass, freezer, magna3)
     assert _state(hass, FLOW) == STATE_UNAVAILABLE
@@ -161,16 +165,37 @@ async def test_the_next_power_up_clears_the_copy_flag(
     magna3.writes.clear()
     await _power_on(hass, freezer, magna3)
 
+    assert magna3.writes == []
+    assert _state(hass, RESULT) == "stored"
+    assert not issue_registry.async_get_issue(
+        DOMAIN, f"stored_setting_{init_integration.entry_id}"
+    )
+    assert init_integration.runtime_data.control.verify_due is False
+
+
+async def test_a_flag_that_does_not_clear_is_tried_again(
+    hass: HomeAssistant,
+    magna3: Magna3,
+    init_integration: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A flag still latched after the clear gets another go 10 minutes later."""
+    magna3.clear_works = False
+    await _select(hass, "constant_pressure")
+    await _wait(hass, freezer, 6)
+    assert _state(hass, RESULT) == "stored"
+    assert _state(hass, CLEAR) == "still_set"
+    assert magna3.copy_bit
+
+    magna3.clear_works = True
+    magna3.writes.clear()
+    await _poll(hass, freezer)
+    assert magna3.writes == []  # not on every poll
+
+    await _wait(hass, freezer, 600)
     assert _state(hass, CLEAR) == "cleared"
-    assert "now [remote 0" in hass.states.get(CLEAR).attributes["details"]
     assert not magna3.copy_bit
     assert magna3.control_writes == [3, 0]
-    assert magna3.local == (3, 6380)
-
-    magna3.writes.clear()
-    await _power_off(hass, freezer, magna3)
-    await _power_on(hass, freezer, magna3)
-    assert magna3.writes == []  # one check per store
 
 
 async def test_choosing_the_same_mode_again_still_clears_the_flag(
@@ -179,11 +204,13 @@ async def test_choosing_the_same_mode_again_still_clears_the_flag(
     init_integration: MockConfigEntry,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """A schedule that re-picks the stored mode doesn't skip the flag clear."""
+    """A schedule that re-picks the stored mode doesn't skip a pending clear."""
+    magna3.clear_works = False
     await _select(hass, "constant_pressure")
     await _wait(hass, freezer, 6)
     await _power_off(hass, freezer, magna3)
     await _select(hass, "constant_pressure")
+    magna3.clear_works = True
     await _power_on(hass, freezer, magna3)
 
     assert _state(hass, RESULT) == "already_held"
@@ -271,10 +298,13 @@ async def test_never_takes_over_a_pump_in_remote(
     assert issue.translation_placeholders["outcome"] == "pump_in_remote"
 
     await _poll(hass, freezer)
-    assert magna3.writes == []  # one try per power-up
+    await _wait(hass, freezer, 600)  # tried again: read, still in remote
+    assert magna3.writes == []
+    assert _state(hass, RESULT) == "pump_in_remote"
 
-    await _power_off(hass, freezer, magna3)
-    await _power_on(hass, freezer, magna3)  # remote is lost with the power
+    magna3.remote = False  # the other master hands back, the pump stays on
+    magna3._publish()
+    await _wait(hass, freezer, 600)
     assert _state(hass, RESULT) == "stored"
     assert _state(hass, PENDING) == STATE_OFF
     assert not issue_registry.async_get_issue(
@@ -301,6 +331,11 @@ async def test_a_failed_check_hands_back_and_raises_an_issue(
         DOMAIN, f"stored_setting_{init_integration.entry_id}"
     )
 
+    magna3.copy_sets = True
+    await _wait(hass, freezer, 600)  # still on: tried again 10 minutes later
+    assert _state(hass, RESULT) == "stored"
+    assert _state(hass, PENDING) == STATE_OFF
+
 
 async def test_power_lost_part_way(
     hass: HomeAssistant,
@@ -309,7 +344,7 @@ async def test_power_lost_part_way(
     freezer: FrozenDateTimeFactory,
     issue_registry: ir.IssueRegistry,
 ) -> None:
-    """A store cut off by the pump losing power is tried at the next power-up."""
+    """A store cut off part way is tried again at the next power-up."""
     magna3.unit.fail_write(100, ModbusTimeoutError())
     await _select(hass, "constant_pressure")
     await _wait(hass, freezer, 6)

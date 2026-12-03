@@ -461,7 +461,7 @@
   "issues": {
     "store_failed": {
       "title": "{name} did not store its new setting",
-      "description": "Storing the queued control mode and setpoint in the pump failed ({outcome}): {details}\n\nThe change stays queued and is tried again at the pump's next power-up. If the pump is in remote, something else is controlling it over Modbus; the integration won't take over from it."
+      "description": "Storing the queued control mode and setpoint in the pump failed ({outcome}): {details}\n\nThe change stays queued. It is tried again at the pump's next power-up, and every 10 minutes while the pump stays on. If the pump is in remote, something else is controlling it over Modbus; the integration won't take over from it."
     },
     "setting_not_held": {
       "title": "{name} lost its stored setting",

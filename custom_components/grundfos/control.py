@@ -54,6 +54,11 @@ STORE_TIMING = StoreTiming()
 APPLY_DELAY = 5
 """Seconds to wait after a change while the pump is on, so a mode and a
 setpoint changed together go in as one store."""
+RETRY_INTERVAL = 600
+"""Seconds between tries while the pump stays on, after a store or a
+CopyToLocal flag clear that didn't succeed. A power-up also brings a try."""
+
+_SETTLED = (ClearOutcome.CLEARED, ClearOutcome.NOT_SET)
 
 
 def option_for(mode: int | None) -> str | None:
@@ -80,13 +85,15 @@ class GrundfosControl:
     """The pump's stored (local) control mode and setpoint, and changes to them.
 
     The CIM module is powered by the pump, and many pumps are only powered
-    while something calls for them, so a change is queued and applied at the
-    next power-up: the first poll that answers after one that didn't. Each
-    power-up gets one try per change. A store that fails leaves the change
-    queued for the next power-up and raises a repair issue.
+    while something calls for them. A change is stored a few seconds after
+    it is made if the pump answers, or else at its next power-up: the first
+    poll that answers after one that didn't. A store that fails leaves the
+    change queued and raises a repair issue; it is tried again at each
+    power-up, and every ``RETRY_INTERVAL`` while the pump stays on.
 
-    At the power-up after a store, it checks that the setting held and, if the
-    CopyToLocal flag the store can leave latched is still set, clears it.
+    Straight after a store it clears the CopyToLocal flag the store can leave
+    latched (retried the same way if that fails). At the next power-up, for
+    a pump that loses power, it checks that the setting survived.
     """
 
     def __init__(
@@ -125,6 +132,7 @@ class GrundfosControl:
         self._rerun = False
         self._task: asyncio.Task[None] | None = None
         self._unsub_apply: CALLBACK_TYPE | None = None
+        self._unsub_retry: CALLBACK_TYPE | None = None
 
     @property
     def target(self) -> Setting | None:
@@ -172,10 +180,19 @@ class GrundfosControl:
 
     @callback
     def async_shutdown(self) -> None:
-        """Stop a scheduled apply. A running store is cancelled with the entry."""
+        """Stop scheduled tries. A running store is cancelled with the entry."""
+        self._cancel_apply()
+        self._cancel_retry()
+
+    def _cancel_apply(self) -> None:
         if self._unsub_apply is not None:
             self._unsub_apply()
             self._unsub_apply = None
+
+    def _cancel_retry(self) -> None:
+        if self._unsub_retry is not None:
+            self._unsub_retry()
+            self._unsub_retry = None
 
     # -- the pump answering or not ------------------------------------------
 
@@ -214,6 +231,7 @@ class GrundfosControl:
         self._powered = False
         self._attempted = None
         self._stored_this_power_up = False
+        self._cancel_retry()  # the power-up brings the next try
 
     # -- changes ------------------------------------------------------------
 
@@ -238,10 +256,11 @@ class GrundfosControl:
         self.setpoints[option] = setpoint
         self.pending = Setting(MODE_OPTIONS[option], setpoint)
         self._attempted = None
+        self._cancel_retry()
         await self._async_save()
         self._notify()
         if self._powered:
-            self.async_shutdown()
+            self._cancel_apply()
             self._unsub_apply = async_call_later(
                 self.hass, APPLY_DELAY, self._apply_now
             )
@@ -269,6 +288,21 @@ class GrundfosControl:
             self._start()
 
     @callback
+    def _schedule_retry(self) -> None:
+        self._cancel_retry()
+        if self._powered:
+            self._unsub_retry = async_call_later(
+                self.hass, RETRY_INTERVAL, self._retry_now
+            )
+
+    @callback
+    def _retry_now(self, _: datetime) -> None:
+        self._unsub_retry = None
+        if self._powered:
+            self._attempted = None
+            self._start()
+
+    @callback
     def _start(self) -> None:
         # Background tasks start eagerly, so one with nothing to do is already
         # done when it is handed back: check done(), not just None.
@@ -289,8 +323,10 @@ class GrundfosControl:
     async def _async_step(self) -> None:
         pending = self.pending
         if pending is not None and pending != self._attempted:
-            await self._async_store(pending)
-        # The check after a store waits for a later power-up, and still runs
+            outcome = await self._async_store(pending)
+            if outcome is not StoreOutcome.ALREADY_HELD:
+                return
+        # The survival check waits for a later power-up or try, and still runs
         # when a change found the stored setting already held.
         if (
             self.verify_due
@@ -300,47 +336,64 @@ class GrundfosControl:
         ):
             await self._async_verify(self.last_stored)
 
-    async def _async_store(self, setting: Setting) -> None:
+    async def _async_store(self, setting: Setting) -> StoreOutcome | None:
+        """Store ``setting``; return the outcome, or None if cut off."""
         self._attempted = setting
         try:
             result = await self.device.async_store_setting(setting, STORE_TIMING)
         except ModbusError as err:
+            error = str(err) or type(err).__name__
             _LOGGER.warning(
-                "%s: storing %s was cut off (%s); trying again at the next power-up",
+                "%s: storing %s was cut off (%s); trying again later",
                 self.entry.title,
                 setting,
-                str(err) or type(err).__name__,
+                error,
             )
-            self._record(INTERRUPTED, f"{setting}: {str(err) or type(err).__name__}")
+            self._record(INTERRUPTED, f"{setting}: {error}")
+            self._schedule_retry()
             await self._async_save()
-            return
+            return None
 
         outcome = result.outcome
+        repeat = self.last_result == str(outcome)
         if outcome.ok and self.pending == setting:
             self.pending = None
         if outcome.wrote:
             self.verify_due = False
-        if outcome is StoreOutcome.STORED:
-            self.last_stored = setting
-            self.verify_due = True
-            self.local = setting
-            self._stored_this_power_up = True
         self._record(str(outcome), str(result))
         if outcome.ok:
             _LOGGER.info("%s: %s", self.entry.title, result)
             ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
         else:
-            _LOGGER.warning(
-                "%s: %s; trying again at the next power-up", self.entry.title, result
+            # A pump left in remote is read every try; say so once.
+            _LOGGER.log(
+                logging.DEBUG if repeat else logging.WARNING,
+                "%s: %s; trying again later",
+                self.entry.title,
+                result,
             )
             self._raise_issue("store_failed", str(outcome), str(result))
+            self._schedule_retry()
+        if outcome is StoreOutcome.STORED:
+            self.last_stored = setting
+            self.verify_due = True
+            self.local = setting
+            self._stored_this_power_up = True
+            try:
+                await self._async_clear_flag(setting)
+            except ModbusError as err:
+                _LOGGER.debug("%s: flag clear cut off: %s", self.entry.title, err)
+                self._schedule_retry()
         await self._async_save()
+        return outcome
 
     async def _async_verify(self, setting: Setting) -> None:
+        """Check a stored setting is still held, and clear a latched flag."""
         try:
             state = await self.device.async_read_control_state()
             if state.remote:
-                return  # can't see the local setting; look again next power-up
+                self._schedule_retry()  # can't see the local setting now
+                return
             self.verify_due = False
             if not state.holds(setting):
                 details = f"{setting}: now [{state}]"
@@ -350,26 +403,32 @@ class GrundfosControl:
                 self._record(NOT_HELD, details)
                 self._raise_issue("setting_not_held", NOT_HELD, details)
             elif state.copy_to_local:
-                clear = await self.device.async_clear_copy_to_local(
-                    setting, STORE_TIMING
-                )
-                self.copy_clear = str(clear.outcome)
-                self.copy_clear_at = dt_util.utcnow()
-                self.copy_clear_details = str(clear)
-                if clear.outcome in (ClearOutcome.CLEARED, ClearOutcome.NOT_SET):
-                    _LOGGER.info("%s: CopyToLocal flag %s", self.entry.title, clear)
-                else:
-                    _LOGGER.warning("%s: CopyToLocal flag %s", self.entry.title, clear)
-                if clear.outcome is ClearOutcome.SETTING_CHANGED:
-                    self._raise_issue(
-                        "copy_flag_clear_failed", str(clear.outcome), str(clear)
-                    )
+                await self._async_clear_flag(setting)
         except ModbusError as err:
             self.verify_due = True
+            self._schedule_retry()
             _LOGGER.debug("%s: check cut off: %s", self.entry.title, err)
         finally:
             self._notify()
             await self._async_save()
+
+    async def _async_clear_flag(self, setting: Setting) -> None:
+        """Clear a latched CopyToLocal flag; keep trying if it doesn't clear."""
+        clear = await self.device.async_clear_copy_to_local(setting, STORE_TIMING)
+        self.copy_clear = str(clear.outcome)
+        self.copy_clear_at = dt_util.utcnow()
+        self.copy_clear_details = str(clear)
+        self._notify()
+        if clear.outcome in _SETTLED:
+            _LOGGER.info("%s: CopyToLocal flag %s", self.entry.title, clear)
+            return
+        _LOGGER.warning("%s: CopyToLocal flag %s", self.entry.title, clear)
+        if clear.outcome is ClearOutcome.SETTING_CHANGED:
+            self._raise_issue("copy_flag_clear_failed", str(clear.outcome), str(clear))
+        else:
+            self.verify_due = True  # try the clear again
+            self._stored_this_power_up = False
+            self._schedule_retry()
 
     def _record(self, result: str, details: str) -> None:
         self.last_result = result
