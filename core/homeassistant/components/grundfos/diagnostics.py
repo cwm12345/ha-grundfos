@@ -33,4 +33,5 @@ async def async_get_config_entry_diagnostics(
         "updated": sorted(coordinator.data.updated),
         "failed": {k: str(v) for k, v in coordinator.data.failed.items()},
         "registers": registers,
+        "stored_setting": coordinator.control.as_dict(),
     }

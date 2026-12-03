@@ -24,6 +24,15 @@
       },
       "low_flow_stop": {
         "default": "mdi:water-off"
+      },
+      "copy_to_local": {
+        "default": "mdi:content-save-cog"
+      },
+      "store_pending": {
+        "default": "mdi:timer-sand-complete",
+        "state": {
+          "on": "mdi:timer-sand"
+        }
       }
     },
     "sensor": {
@@ -104,6 +113,22 @@
       },
       "heat_differential_temperature": {
         "default": "mdi:thermometer-lines"
+      },
+      "last_store_result": {
+        "default": "mdi:content-save-check"
+      },
+      "copy_flag_clear": {
+        "default": "mdi:content-save-cog"
+      }
+    },
+    "number": {
+      "stored_setpoint": {
+        "default": "mdi:target"
+      }
+    },
+    "select": {
+      "stored_control_mode": {
+        "default": "mdi:tune-variant"
       }
     }
   }

@@ -1,0 +1,401 @@
+"""Store a control mode and setpoint as the pump's own, at the next power-up."""
+
+# Written by Claude, guided by Chris.
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from datetime import datetime
+import logging
+from typing import Any
+
+from modbus_connection import ModbusError
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import DOMAIN
+from .grundfos_modbus import (
+    ClearOutcome,
+    ControlMode,
+    GrundfosPump,
+    PumpStatus,
+    Setting,
+    StoreOutcome,
+    StoreTiming,
+    local_modes,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+STORAGE_VERSION = 1
+
+MODE_OPTIONS: dict[str, ControlMode] = {
+    "constant_flow": ControlMode.CONSTANT_FLOW,
+    "constant_pressure": ControlMode.CONSTANT_PRESSURE,
+    "proportional_pressure": ControlMode.PROPORTIONAL_PRESSURE,
+}
+"""The control modes the stored-mode select offers, by option."""
+
+INTERRUPTED = "interrupted"
+"""A store cut off part way, usually by the pump losing power."""
+NOT_HELD = "not_held"
+"""The setting stored at the previous power-up had gone by this one."""
+RESULTS = [*(str(outcome) for outcome in StoreOutcome), INTERRUPTED, NOT_HELD]
+"""Every value the last-store-result sensor can take."""
+
+STORE_TIMING = StoreTiming()
+APPLY_DELAY = 5
+"""Seconds to wait after a change while the pump is on, so a mode and a
+setpoint changed together go in as one store."""
+
+
+def option_for(mode: int | None) -> str | None:
+    """Return the select option a control mode read from the pump belongs to."""
+    for option, control_mode in MODE_OPTIONS.items():
+        if mode in local_modes(control_mode):
+            return option
+    return None
+
+
+def _setting(raw: Any) -> Setting | None:
+    if not raw:
+        return None
+    return Setting(ControlMode(raw["control_mode"]), raw["setpoint"])
+
+
+def _raw(setting: Setting | None) -> dict[str, int] | None:
+    if setting is None:
+        return None
+    return {"control_mode": int(setting.control_mode), "setpoint": setting.setpoint}
+
+
+class GrundfosControl:
+    """The pump's stored (local) control mode and setpoint, and changes to them.
+
+    The CIM module is powered by the pump, and many pumps are only powered
+    while something calls for them, so a change is queued and applied at the
+    next power-up: the first poll that answers after one that didn't. Each
+    power-up gets one try per change. A store that fails leaves the change
+    queued for the next power-up and raises a repair issue.
+
+    At the power-up after a store, it checks that the setting held and, if the
+    CopyToLocal flag the store can leave latched is still set, clears it.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        device: GrundfosPump,
+        notify: Callable[[], None],
+    ) -> None:
+        """Initialize, empty until ``async_load``."""
+        self.hass = hass
+        self.entry = entry
+        self.device = device
+        self._notify = notify
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+        )
+        self.pending: Setting | None = None
+        """The change waiting for the pump, if any."""
+        self.last_stored: Setting | None = None
+        self.verify_due = False
+        """Check the last store held, at the next power-up."""
+        self.local: Setting | None = None
+        """The pump's own setting as last read, when the select names its mode."""
+        self.setpoints: dict[str, int] = {}
+        """The setpoint last seen or chosen for each mode."""
+        self.last_result: str | None = None
+        self.last_result_at: datetime | None = None
+        self.last_details: str | None = None
+        self.copy_clear: str | None = None
+        self.copy_clear_at: datetime | None = None
+        self.copy_clear_details: str | None = None
+        self._attempted: Setting | None = None
+        self._powered = False
+        self._stored_this_power_up = False
+        self._rerun = False
+        self._task: asyncio.Task[None] | None = None
+        self._unsub_apply: CALLBACK_TYPE | None = None
+
+    @property
+    def target(self) -> Setting | None:
+        """The pending change, or else the pump's own setting."""
+        return self.pending or self.local
+
+    @property
+    def issue_id(self) -> str:
+        """Return the ID of the repair issue for this pump."""
+        return f"stored_setting_{self.entry.entry_id}"
+
+    async def async_load(self) -> None:
+        """Restore what was queued or learned before a restart."""
+        data = await self._store.async_load() or {}
+        self.pending = _setting(data.get("pending"))
+        self.last_stored = _setting(data.get("last_stored"))
+        self.verify_due = bool(data.get("verify_due"))
+        self.local = _setting(data.get("local"))
+        self.setpoints = dict(data.get("setpoints", {}))
+        self.last_result = data.get("last_result")
+        self.last_result_at = _time(data.get("last_result_at"))
+        self.last_details = data.get("last_details")
+        self.copy_clear = data.get("copy_clear")
+        self.copy_clear_at = _time(data.get("copy_clear_at"))
+        self.copy_clear_details = data.get("copy_clear_details")
+
+    def as_dict(self) -> dict[str, Any]:
+        """Everything that is kept, as stored and as diagnostics show it."""
+        return {
+            "pending": _raw(self.pending),
+            "last_stored": _raw(self.last_stored),
+            "verify_due": self.verify_due,
+            "local": _raw(self.local),
+            "setpoints": self.setpoints,
+            "last_result": self.last_result,
+            "last_result_at": _iso(self.last_result_at),
+            "last_details": self.last_details,
+            "copy_clear": self.copy_clear,
+            "copy_clear_at": _iso(self.copy_clear_at),
+            "copy_clear_details": self.copy_clear_details,
+        }
+
+    async def _async_save(self) -> None:
+        await self._store.async_save(self.as_dict())
+
+    @callback
+    def async_shutdown(self) -> None:
+        """Stop a scheduled apply. A running store is cancelled with the entry."""
+        if self._unsub_apply is not None:
+            self._unsub_apply()
+            self._unsub_apply = None
+
+    # -- the pump answering or not ------------------------------------------
+
+    @callback
+    def async_pump_answered(self, learn: bool) -> None:
+        """Handle a poll that answered: learn the setting, start a power-up's work.
+
+        ``learn`` is whether the status and data blocks both answered, so the
+        mode and setpoint read are current.
+        """
+        if learn:
+            self._learn()
+        if not self._powered:
+            self._powered = True
+            self._start()
+
+    def _learn(self) -> None:
+        status = self.device.status
+        user_setpoint = self.device.data.user_setpoint
+        option = option_for(status.control_mode_raw)
+        if (
+            status.flag(PumpStatus.REMOTE) is not False
+            or option is None
+            or user_setpoint is None
+        ):
+            return
+        local = Setting(MODE_OPTIONS[option], round(user_setpoint * 100))
+        if local != self.local:
+            self.local = local
+            self.setpoints[option] = local.setpoint
+            self._store.async_delay_save(self.as_dict, 10)
+
+    @callback
+    def async_pump_silent(self) -> None:
+        """Handle a poll with no answer: the pump is off; the next answer is a power-up."""
+        self._powered = False
+        self._attempted = None
+        self._stored_this_power_up = False
+
+    # -- changes ------------------------------------------------------------
+
+    async def async_request(
+        self, option: str | None = None, setpoint: int | None = None
+    ) -> None:
+        """Queue a change of mode, setpoint or both.
+
+        A mode change takes the setpoint last seen or chosen for that mode,
+        or else keeps the current one.
+        """
+        base = self.target
+        base_option = option_for(base.control_mode) if base else None
+        if option is None:
+            option = base_option
+            if option is None:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="no_mode_known"
+                )
+        if setpoint is None:
+            setpoint = self._setpoint_for(option, base, base_option)
+        self.setpoints[option] = setpoint
+        self.pending = Setting(MODE_OPTIONS[option], setpoint)
+        self._attempted = None
+        await self._async_save()
+        self._notify()
+        if self._powered:
+            self.async_shutdown()
+            self._unsub_apply = async_call_later(
+                self.hass, APPLY_DELAY, self._apply_now
+            )
+
+    def _setpoint_for(
+        self, option: str, base: Setting | None, base_option: str | None
+    ) -> int:
+        """Return the setpoint a change to ``option`` keeps or brings back."""
+        if option != base_option and option in self.setpoints:
+            return self.setpoints[option]
+        if base is not None:
+            return base.setpoint
+        # The pump runs a mode the select doesn't offer: keep its setpoint.
+        user_setpoint = self.device.data.user_setpoint
+        if user_setpoint is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_setpoint_known"
+            )
+        return round(user_setpoint * 100)
+
+    @callback
+    def _apply_now(self, _: datetime) -> None:
+        self._unsub_apply = None
+        if self._powered:
+            self._start()
+
+    @callback
+    def _start(self) -> None:
+        # Background tasks start eagerly, so one with nothing to do is already
+        # done when it is handed back: check done(), not just None.
+        if self._task is not None and not self._task.done():
+            self._rerun = True
+            return
+        self._task = self.entry.async_create_background_task(
+            self.hass, self._async_run(), f"{DOMAIN} stored setting"
+        )
+
+    async def _async_run(self) -> None:
+        while True:
+            self._rerun = False
+            await self._async_step()
+            if not self._rerun or not self._powered:
+                break
+
+    async def _async_step(self) -> None:
+        pending = self.pending
+        if pending is not None and pending != self._attempted:
+            await self._async_store(pending)
+        # The check after a store waits for a later power-up, and still runs
+        # when a change found the stored setting already held.
+        if (
+            self.verify_due
+            and self.last_stored is not None
+            and self.pending is None
+            and not self._stored_this_power_up
+        ):
+            await self._async_verify(self.last_stored)
+
+    async def _async_store(self, setting: Setting) -> None:
+        self._attempted = setting
+        try:
+            result = await self.device.async_store_setting(setting, STORE_TIMING)
+        except ModbusError as err:
+            _LOGGER.warning(
+                "%s: storing %s was cut off (%s); trying again at the next power-up",
+                self.entry.title,
+                setting,
+                str(err) or type(err).__name__,
+            )
+            self._record(INTERRUPTED, f"{setting}: {str(err) or type(err).__name__}")
+            await self._async_save()
+            return
+
+        outcome = result.outcome
+        if outcome.ok and self.pending == setting:
+            self.pending = None
+        if outcome.wrote:
+            self.verify_due = False
+        if outcome is StoreOutcome.STORED:
+            self.last_stored = setting
+            self.verify_due = True
+            self.local = setting
+            self._stored_this_power_up = True
+        self._record(str(outcome), str(result))
+        if outcome.ok:
+            _LOGGER.info("%s: %s", self.entry.title, result)
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+        else:
+            _LOGGER.warning(
+                "%s: %s; trying again at the next power-up", self.entry.title, result
+            )
+            self._raise_issue("store_failed", str(outcome), str(result))
+        await self._async_save()
+
+    async def _async_verify(self, setting: Setting) -> None:
+        try:
+            state = await self.device.async_read_control_state()
+            if state.remote:
+                return  # can't see the local setting; look again next power-up
+            self.verify_due = False
+            if not state.holds(setting):
+                details = f"{setting}: now [{state}]"
+                _LOGGER.warning(
+                    "%s: the stored setting did not hold: %s", self.entry.title, details
+                )
+                self._record(NOT_HELD, details)
+                self._raise_issue("setting_not_held", NOT_HELD, details)
+            elif state.copy_to_local:
+                clear = await self.device.async_clear_copy_to_local(
+                    setting, STORE_TIMING
+                )
+                self.copy_clear = str(clear.outcome)
+                self.copy_clear_at = dt_util.utcnow()
+                self.copy_clear_details = str(clear)
+                if clear.outcome in (ClearOutcome.CLEARED, ClearOutcome.NOT_SET):
+                    _LOGGER.info("%s: CopyToLocal flag %s", self.entry.title, clear)
+                else:
+                    _LOGGER.warning("%s: CopyToLocal flag %s", self.entry.title, clear)
+                if clear.outcome is ClearOutcome.SETTING_CHANGED:
+                    self._raise_issue(
+                        "copy_flag_clear_failed", str(clear.outcome), str(clear)
+                    )
+        except ModbusError as err:
+            self.verify_due = True
+            _LOGGER.debug("%s: check cut off: %s", self.entry.title, err)
+        finally:
+            self._notify()
+            await self._async_save()
+
+    def _record(self, result: str, details: str) -> None:
+        self.last_result = result
+        self.last_result_at = dt_util.utcnow()
+        self.last_details = details
+        self._notify()
+
+    def _raise_issue(self, key: str, outcome: str, details: str) -> None:
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self.issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=key,
+            translation_placeholders={
+                "name": self.entry.title,
+                "outcome": outcome,
+                "details": details,
+            },
+        )
+
+
+def _time(value: str | None) -> datetime | None:
+    return dt_util.parse_datetime(value) if value else None
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
