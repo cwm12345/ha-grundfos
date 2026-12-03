@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import IntEnum
+from typing import Any
 
 from grundfos_modbus import (
     AlarmCode,
@@ -43,8 +45,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
+from .control import CLEAR_RESULTS, RESULTS, GrundfosControl
 from .coordinator import GrundfosConfigEntry
-from .entity import GrundfosEntity, GrundfosEntityDescription
+from .entity import GrundfosControlEntity, GrundfosEntity, GrundfosEntityDescription
 
 PARALLEL_UPDATES = 0
 
@@ -420,6 +423,10 @@ async def async_setup_entry(
         for description in SENSOR_DESCRIPTIONS
         if description.exists_fn(device)
     )
+    async_add_entities(
+        GrundfosControlSensor(entry, description)
+        for description in CONTROL_SENSOR_DESCRIPTIONS
+    )
 
 
 class GrundfosSensor(GrundfosEntity, SensorEntity):
@@ -431,3 +438,56 @@ class GrundfosSensor(GrundfosEntity, SensorEntity):
     def native_value(self) -> StateType:
         """The value from the latest poll."""
         return self.entity_description.value_fn(self.coordinator.device)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GrundfosControlSensorDescription(SensorEntityDescription):
+    """Describe a sensor on the stored-setting changes."""
+
+    value_fn: Callable[[GrundfosControl], str | None]
+    at_fn: Callable[[GrundfosControl], datetime | None]
+    details_fn: Callable[[GrundfosControl], str | None]
+
+
+CONTROL_SENSOR_DESCRIPTIONS: tuple[GrundfosControlSensorDescription, ...] = (
+    GrundfosControlSensorDescription(
+        key="last_store_result",
+        translation_key="last_store_result",
+        device_class=SensorDeviceClass.ENUM,
+        entity_category=_DIAGNOSTIC,
+        options=RESULTS,
+        value_fn=lambda c: c.last_result,
+        at_fn=lambda c: c.last_result_at,
+        details_fn=lambda c: c.last_details,
+    ),
+    GrundfosControlSensorDescription(
+        key="copy_flag_clear",
+        translation_key="copy_flag_clear",
+        device_class=SensorDeviceClass.ENUM,
+        entity_category=_DIAGNOSTIC,
+        options=CLEAR_RESULTS,
+        value_fn=lambda c: c.copy_clear,
+        at_fn=lambda c: c.copy_clear_at,
+        details_fn=lambda c: c.copy_clear_details,
+    ),
+)
+
+
+class GrundfosControlSensor(GrundfosControlEntity, SensorEntity):
+    """How the latest store, or CopyToLocal flag clear, went."""
+
+    entity_description: GrundfosControlSensorDescription
+
+    @property
+    def native_value(self) -> str | None:
+        """The outcome, as a state an automation can watch."""
+        return self.entity_description.value_fn(self.control)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """When it happened, and what the pump read before and after."""
+        at = self.entity_description.at_fn(self.control)
+        return {
+            "at": at.isoformat() if at else None,
+            "details": self.entity_description.details_fn(self.control),
+        }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -17,7 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import GrundfosConfigEntry
-from .entity import GrundfosEntity, GrundfosEntityDescription
+from .entity import GrundfosControlEntity, GrundfosEntity, GrundfosEntityDescription
 from .grundfos_modbus import GrundfosPump, PumpStatus
 
 PARALLEL_UPDATES = 0
@@ -63,6 +64,19 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[GrundfosBinarySensorDescription, ...] = (
     _flag("at_min_speed", PumpStatus.AT_MIN_SPEED, entity_category=_DIAGNOSTIC),
     _flag("at_max_power", PumpStatus.AT_MAX_POWER, entity_category=_DIAGNOSTIC),
     _flag("low_flow_stop", PumpStatus.LOW_FLOW_STOP, entity_category=_DIAGNOSTIC),
+    _flag("copy_to_local", PumpStatus.COPY_TO_LOCAL, entity_category=_DIAGNOSTIC),
+)
+
+STORE_PENDING = BinarySensorEntityDescription(
+    key="store_pending",
+    translation_key="store_pending",
+    entity_category=_DIAGNOSTIC,
+)
+
+STORE_PROBLEM = BinarySensorEntityDescription(
+    key="store_problem",
+    translation_key="store_problem",
+    device_class=_PROBLEM,
 )
 
 
@@ -76,6 +90,12 @@ async def async_setup_entry(
         GrundfosBinarySensor(entry, description)
         for description in BINARY_SENSOR_DESCRIPTIONS
     )
+    async_add_entities(
+        [
+            GrundfosStorePending(entry, STORE_PENDING),
+            GrundfosStoreProblem(entry, STORE_PROBLEM),
+        ]
+    )
 
 
 class GrundfosBinarySensor(GrundfosEntity, BinarySensorEntity):
@@ -87,3 +107,26 @@ class GrundfosBinarySensor(GrundfosEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """The state from the latest poll."""
         return self.entity_description.value_fn(self.coordinator.device)
+
+
+class GrundfosStorePending(GrundfosControlEntity, BinarySensorEntity):
+    """Whether a change of stored setting is waiting for the pump."""
+
+    @property
+    def is_on(self) -> bool:
+        """On until the change is stored, or found already held."""
+        return self.control.pending is not None
+
+
+class GrundfosStoreProblem(GrundfosControlEntity, BinarySensorEntity):
+    """Whether a store, its check or the CopyToLocal flag clear has failed."""
+
+    @property
+    def is_on(self) -> bool:
+        """On from a failure until a later try works, as the repair issue is."""
+        return self.control.problem is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Which problem, its outcome and what the pump read."""
+        return dict(self.control.problem or {})

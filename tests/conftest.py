@@ -10,9 +10,22 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.grundfos.const import DOMAIN
+
+# Through the integration, which has the library vendored in the custom build.
+from custom_components.grundfos.control import StoreTiming
 from homeassistant.core import HomeAssistant
 
 from . import MOCK_TITLE, MOCK_UNIQUE_ID, MOCK_USER_INPUT, seed_pump
+
+
+@pytest.fixture(autouse=True)
+def instant_store() -> Generator[None]:
+    """Run the store sequence without its settling pauses."""
+    with patch(
+        "custom_components.grundfos.control.STORE_TIMING",
+        StoreTiming(0, 0, 0, 0),
+    ):
+        yield
 
 
 @pytest.fixture

@@ -50,6 +50,15 @@
       },
       "low_flow_stop": {
         "name": "Low-flow stop"
+      },
+      "copy_to_local": {
+        "name": "CopyToLocal flag"
+      },
+      "store_pending": {
+        "name": "Setting change pending"
+      },
+      "store_problem": {
+        "name": "Stored setting problem"
       }
     },
     "sensor": {
@@ -367,6 +376,75 @@
       },
       "heat_differential_temperature": {
         "name": "Heat differential temperature"
+      },
+      "last_store_result": {
+        "name": "Last store result",
+        "state": {
+          "stored": "Stored",
+          "already_held": "Already held",
+          "pump_in_remote": "Refused: pump in remote",
+          "watchdog_enabled": "Refused: Modbus watchdog on",
+          "remote_not_taken": "Remote setting not taken",
+          "copy_not_set": "CopyToLocal did not set",
+          "not_stored": "Not stored",
+          "interrupted": "Interrupted",
+          "not_held": "Stored setting did not hold"
+        },
+        "state_attributes": {
+          "at": {
+            "name": "At"
+          },
+          "details": {
+            "name": "Details"
+          }
+        }
+      },
+      "copy_flag_clear": {
+        "name": "CopyToLocal flag clear",
+        "state": {
+          "cleared": "Cleared",
+          "not_set": "Not set",
+          "skipped": "Skipped",
+          "still_set": "Still set",
+          "setting_changed": "Setting changed",
+          "interrupted": "Interrupted"
+        },
+        "state_attributes": {
+          "at": {
+            "name": "At"
+          },
+          "details": {
+            "name": "Details"
+          }
+        }
+      }
+    },
+    "number": {
+      "stored_setpoint": {
+        "name": "Stored setpoint"
+      }
+    },
+    "select": {
+      "stored_control_mode": {
+        "name": "Stored control mode",
+        "state": {
+          "constant_flow": "Constant flow",
+          "constant_pressure": "Constant pressure",
+          "proportional_pressure": "Proportional pressure"
+        },
+        "state_attributes": {
+          "pending": {
+            "name": "Pending"
+          },
+          "pump_control_mode": {
+            "name": "Pump's own control mode",
+            "state": {
+              "constant_flow": "Constant flow",
+              "constant_pressure": "Constant pressure",
+              "proportional_pressure": "Proportional pressure"
+            }
+          }
+        }
       }
     }
   },
@@ -376,6 +454,26 @@
     },
     "no_component_answered": {
       "message": "The pump did not answer any register block"
+    },
+    "no_mode_known": {
+      "message": "The pump's control mode isn't known yet; choose a stored control mode first"
+    },
+    "no_setpoint_known": {
+      "message": "No setpoint is known for this mode yet; set the stored setpoint after choosing the mode"
+    }
+  },
+  "issues": {
+    "store_failed": {
+      "title": "{name} did not store its new setting",
+      "description": "Storing the queued control mode and setpoint in the pump failed ({outcome}): {details}\n\nThe change stays queued. It is tried again at the pump's next power-up, and every 10 minutes while the pump stays on; this issue goes away when a try works. If the pump is in remote, something else is controlling it over Modbus, and the integration won't take over from it. If it was interrupted twice in a row, the connection to the CIM module is dropping out."
+    },
+    "setting_not_held": {
+      "title": "{name} lost its stored setting",
+      "description": "The setting stored at the previous power-up was gone by the next one: {details}\n\nSomeone may have changed it on the pump or in Grundfos GO. Choose the stored control mode again to store it again; this issue goes away when that works."
+    },
+    "copy_flag_clear_failed": {
+      "title": "{name} did not clear its CopyToLocal flag",
+      "description": "Clearing the CopyToLocal flag after storing a setting failed ({outcome}): {details}\n\nIf the outcome is setting_changed, the pump ended up on a different setting: check its control mode and setpoint, and choose the stored control mode again. Otherwise the clear is tried again at the pump's next power-up, and every 10 minutes while it stays on; this issue goes away when a try works."
     }
   }
 }

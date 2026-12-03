@@ -17,6 +17,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN, MANUFACTURER, SCAN_INTERVAL
+from .control import GrundfosControl
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class GrundfosCoordinator(DataUpdateCoordinator[UpdateReport]):
             update_interval=timedelta(seconds=SCAN_INTERVAL),
         )
         self.device = device
+        self.control = GrundfosControl(hass, entry, device, self.async_update_listeners)
         self._failed: frozenset[str] = frozenset()
 
     @property
@@ -61,12 +63,14 @@ class GrundfosCoordinator(DataUpdateCoordinator[UpdateReport]):
         try:
             report = await self.device.async_update()
         except ModbusError as err:
+            self.control.async_pump_silent()
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="modbus_error",
                 translation_placeholders={"error": str(err) or type(err).__name__},
             ) from err
         if not report.updated:
+            self.control.async_pump_silent()
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="no_component_answered",
@@ -81,4 +85,5 @@ class GrundfosCoordinator(DataUpdateCoordinator[UpdateReport]):
         for name in sorted(self._failed - report.failed.keys()):
             _LOGGER.info("%s: %s is available again", self.name, name)
         self._failed = frozenset(report.failed)
+        self.control.async_pump_answered({"status", "data"} <= report.updated)
         return report

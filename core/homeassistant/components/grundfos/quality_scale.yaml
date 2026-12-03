@@ -2,7 +2,7 @@ rules:
   # Bronze
   action-setup:
     status: exempt
-    comment: This integration does not provide any actions.
+    comment: This integration does not provide any service actions.
   appropriate-polling: done
   brands: todo
   common-modules: done
@@ -11,7 +11,7 @@ rules:
   dependency-transparency: done
   docs-actions:
     status: exempt
-    comment: This integration does not provide any actions.
+    comment: This integration does not provide any service actions.
   docs-high-level-description: todo
   docs-installation-instructions: todo
   docs-removal-instructions: todo
@@ -26,9 +26,7 @@ rules:
   unique-config-entry: done
 
   # Silver
-  action-exceptions:
-    status: exempt
-    comment: This integration is read-only and provides no actions.
+  action-exceptions: done
   config-entry-unloading: done
   docs-configuration-parameters:
     status: exempt
@@ -69,9 +67,7 @@ rules:
   exception-translations: done
   icon-translations: done
   reconfiguration-flow: todo
-  repair-issues:
-    status: exempt
-    comment: This integration has no user-actionable issues to repair.
+  repair-issues: done
   stale-devices:
     status: exempt
     comment: One config entry is one pump; removing the entry removes the device.
