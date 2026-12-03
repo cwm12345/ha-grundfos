@@ -9,10 +9,11 @@ from modbus_connection import ModbusTcpParams
 from homeassistant.components.modbus import async_get_unit
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
 from .const import CONF_UNIT_ID, DOMAIN
-from .control import STORAGE_VERSION
+from .control import STORAGE_VERSION, issue_id
 from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
 from .grundfos_modbus import GrundfosPump
 
@@ -57,3 +58,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: GrundfosConfigEntry) ->
     await Store[dict](
         hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
     ).async_remove()
+    ir.async_delete_issue(hass, DOMAIN, issue_id(entry.entry_id))

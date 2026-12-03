@@ -56,6 +56,9 @@
       },
       "store_pending": {
         "name": "Setting change pending"
+      },
+      "store_problem": {
+        "name": "Stored setting problem"
       }
     },
     "sensor": {
@@ -403,7 +406,8 @@
           "not_set": "Not set",
           "skipped": "Skipped",
           "still_set": "Still set",
-          "setting_changed": "Setting changed"
+          "setting_changed": "Setting changed",
+          "interrupted": "Interrupted"
         },
         "state_attributes": {
           "at": {
@@ -461,15 +465,15 @@
   "issues": {
     "store_failed": {
       "title": "{name} did not store its new setting",
-      "description": "Storing the queued control mode and setpoint in the pump failed ({outcome}): {details}\n\nThe change stays queued. It is tried again at the pump's next power-up, and every 10 minutes while the pump stays on. If the pump is in remote, something else is controlling it over Modbus; the integration won't take over from it."
+      "description": "Storing the queued control mode and setpoint in the pump failed ({outcome}): {details}\n\nThe change stays queued. It is tried again at the pump's next power-up, and every 10 minutes while the pump stays on; this issue goes away when a try works. If the pump is in remote, something else is controlling it over Modbus, and the integration won't take over from it. If it was interrupted twice in a row, the connection to the CIM module is dropping out."
     },
     "setting_not_held": {
       "title": "{name} lost its stored setting",
-      "description": "The setting stored at the previous power-up was gone by the next one: {details}\n\nSomeone may have changed it on the pump or in Grundfos GO. Choose the stored control mode again to store it again."
+      "description": "The setting stored at the previous power-up was gone by the next one: {details}\n\nSomeone may have changed it on the pump or in Grundfos GO. Choose the stored control mode again to store it again; this issue goes away when that works."
     },
     "copy_flag_clear_failed": {
-      "title": "{name} changed setting while clearing its CopyToLocal flag",
-      "description": "Clearing the CopyToLocal flag left the pump on a different setting ({outcome}): {details}\n\nCheck the pump's control mode and setpoint."
+      "title": "{name} did not clear its CopyToLocal flag",
+      "description": "Clearing the CopyToLocal flag after storing a setting failed ({outcome}): {details}\n\nIf the outcome is setting_changed, the pump ended up on a different setting: check its control mode and setpoint, and choose the stored control mode again. Otherwise the clear is tried again at the pump's next power-up, and every 10 minutes while it stays on; this issue goes away when a try works."
     }
   }
 }

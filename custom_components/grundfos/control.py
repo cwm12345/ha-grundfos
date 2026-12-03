@@ -49,6 +49,13 @@ NOT_HELD = "not_held"
 """The setting stored at the previous power-up had gone by this one."""
 RESULTS = [*(str(outcome) for outcome in StoreOutcome), INTERRUPTED, NOT_HELD]
 """Every value the last-store-result sensor can take."""
+CLEAR_RESULTS = [*(str(outcome) for outcome in ClearOutcome), INTERRUPTED]
+"""Every value the CopyToLocal-flag-clear sensor can take."""
+
+STORE_FAILED = "store_failed"
+SETTING_NOT_HELD = "setting_not_held"
+CLEAR_FAILED = "copy_flag_clear_failed"
+"""The problems, each a repair issue's translation key."""
 
 STORE_TIMING = StoreTiming()
 APPLY_DELAY = 5
@@ -59,6 +66,11 @@ RETRY_INTERVAL = 600
 CopyToLocal flag clear that didn't succeed. A power-up also brings a try."""
 
 _SETTLED = (ClearOutcome.CLEARED, ClearOutcome.NOT_SET)
+
+
+def issue_id(entry_id: str) -> str:
+    """Return the ID of the repair issue for a pump's stored setting."""
+    return f"stored_setting_{entry_id}"
 
 
 def option_for(mode: int | None) -> str | None:
@@ -88,12 +100,17 @@ class GrundfosControl:
     while something calls for them. A change is stored a few seconds after
     it is made if the pump answers, or else at its next power-up: the first
     poll that answers after one that didn't. A store that fails leaves the
-    change queued and raises a repair issue; it is tried again at each
-    power-up, and every ``RETRY_INTERVAL`` while the pump stays on.
+    change queued; it is tried again at each power-up, and every
+    ``RETRY_INTERVAL`` while the pump stays on.
 
     Straight after a store it clears the CopyToLocal flag the store can leave
     latched (retried the same way if that fails). At the next power-up, for
     a pump that loses power, it checks that the setting survived.
+
+    Neither should fail, so any failure is a problem: logged as an error,
+    raised as a repair issue and shown by the problem sensor, until a later
+    try works. A single cut-off is the exception, since the pump can lose
+    power part way: only a second one in a row is a problem.
     """
 
     def __init__(
@@ -126,6 +143,8 @@ class GrundfosControl:
         self.copy_clear: str | None = None
         self.copy_clear_at: datetime | None = None
         self.copy_clear_details: str | None = None
+        self.problem: dict[str, str] | None = None
+        """The open problem: its issue ``key``, ``outcome`` and ``details``."""
         self._attempted: Setting | None = None
         self._powered = False
         self._stored_this_power_up = False
@@ -142,7 +161,7 @@ class GrundfosControl:
     @property
     def issue_id(self) -> str:
         """Return the ID of the repair issue for this pump."""
-        return f"stored_setting_{self.entry.entry_id}"
+        return issue_id(self.entry.entry_id)
 
     async def async_load(self) -> None:
         """Restore what was queued or learned before a restart."""
@@ -158,6 +177,9 @@ class GrundfosControl:
         self.copy_clear = data.get("copy_clear")
         self.copy_clear_at = _time(data.get("copy_clear_at"))
         self.copy_clear_details = data.get("copy_clear_details")
+        # Repair issues don't outlast a restart; raise an open one again.
+        if problem := data.get("problem"):
+            self._raise_problem(problem["key"], problem["outcome"], problem["details"])
 
     def as_dict(self) -> dict[str, Any]:
         """Everything that is kept, as stored and as diagnostics show it."""
@@ -173,6 +195,7 @@ class GrundfosControl:
             "copy_clear": self.copy_clear,
             "copy_clear_at": _iso(self.copy_clear_at),
             "copy_clear_details": self.copy_clear_details,
+            "problem": self.problem,
         }
 
     async def _async_save(self) -> None:
@@ -342,20 +365,21 @@ class GrundfosControl:
         try:
             result = await self.device.async_store_setting(setting, STORE_TIMING)
         except ModbusError as err:
-            error = str(err) or type(err).__name__
-            _LOGGER.warning(
-                "%s: storing %s was cut off (%s); trying again later",
-                self.entry.title,
-                setting,
-                error,
-            )
-            self._record(INTERRUPTED, f"{setting}: {error}")
+            details = f"{setting}: {str(err) or type(err).__name__}"
+            if self.last_result == INTERRUPTED:
+                self._raise_problem(STORE_FAILED, INTERRUPTED, details)
+            else:
+                _LOGGER.warning(
+                    "%s: storing was cut off (%s); trying again later",
+                    self.entry.title,
+                    details,
+                )
+            self._record(INTERRUPTED, details)
             self._schedule_retry()
             await self._async_save()
             return None
 
         outcome = result.outcome
-        repeat = self.last_result == str(outcome)
         if outcome.ok and self.pending == setting:
             self.pending = None
         if outcome.wrote:
@@ -363,27 +387,16 @@ class GrundfosControl:
         self._record(str(outcome), str(result))
         if outcome.ok:
             _LOGGER.info("%s: %s", self.entry.title, result)
-            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            self._resolve()
         else:
-            # A pump left in remote is read every try; say so once.
-            _LOGGER.log(
-                logging.DEBUG if repeat else logging.WARNING,
-                "%s: %s; trying again later",
-                self.entry.title,
-                result,
-            )
-            self._raise_issue("store_failed", str(outcome), str(result))
+            self._raise_problem(STORE_FAILED, str(outcome), str(result))
             self._schedule_retry()
         if outcome is StoreOutcome.STORED:
             self.last_stored = setting
             self.verify_due = True
             self.local = setting
             self._stored_this_power_up = True
-            try:
-                await self._async_clear_flag(setting)
-            except ModbusError as err:
-                _LOGGER.debug("%s: flag clear cut off: %s", self.entry.title, err)
-                self._schedule_retry()
+            await self._async_clear_flag(setting)
         await self._async_save()
         return outcome
 
@@ -397,11 +410,8 @@ class GrundfosControl:
             self.verify_due = False
             if not state.holds(setting):
                 details = f"{setting}: now [{state}]"
-                _LOGGER.warning(
-                    "%s: the stored setting did not hold: %s", self.entry.title, details
-                )
                 self._record(NOT_HELD, details)
-                self._raise_issue("setting_not_held", NOT_HELD, details)
+                self._raise_problem(SETTING_NOT_HELD, NOT_HELD, details)
             elif state.copy_to_local:
                 await self._async_clear_flag(setting)
         except ModbusError as err:
@@ -414,18 +424,31 @@ class GrundfosControl:
 
     async def _async_clear_flag(self, setting: Setting) -> None:
         """Clear a latched CopyToLocal flag; keep trying if it doesn't clear."""
-        clear = await self.device.async_clear_copy_to_local(setting, STORE_TIMING)
-        self.copy_clear = str(clear.outcome)
-        self.copy_clear_at = dt_util.utcnow()
-        self.copy_clear_details = str(clear)
-        self._notify()
-        if clear.outcome in _SETTLED:
-            _LOGGER.info("%s: CopyToLocal flag %s", self.entry.title, clear)
-            return
-        _LOGGER.warning("%s: CopyToLocal flag %s", self.entry.title, clear)
-        if clear.outcome is ClearOutcome.SETTING_CHANGED:
-            self._raise_issue("copy_flag_clear_failed", str(clear.outcome), str(clear))
+        try:
+            clear = await self.device.async_clear_copy_to_local(setting, STORE_TIMING)
+        except ModbusError as err:
+            outcome = INTERRUPTED
+            details = f"{setting}: {str(err) or type(err).__name__}"
+            problem = self.copy_clear == INTERRUPTED  # a second cut-off in a row
         else:
+            outcome, details, problem = str(clear.outcome), str(clear), True
+        self.copy_clear = outcome
+        self.copy_clear_at = dt_util.utcnow()
+        self.copy_clear_details = details
+        self._notify()
+        if outcome in _SETTLED:
+            _LOGGER.info("%s: CopyToLocal flag %s", self.entry.title, details)
+            self._resolve(CLEAR_FAILED)
+            return
+        if problem:
+            self._raise_problem(CLEAR_FAILED, outcome, details)
+        else:
+            _LOGGER.warning(
+                "%s: CopyToLocal flag clear was cut off (%s); trying again later",
+                self.entry.title,
+                details,
+            )
+        if outcome != ClearOutcome.SETTING_CHANGED:
             self.verify_due = True  # try the clear again
             self._stored_this_power_up = False
             self._schedule_retry()
@@ -436,13 +459,26 @@ class GrundfosControl:
         self.last_details = details
         self._notify()
 
-    def _raise_issue(self, key: str, outcome: str, details: str) -> None:
+    def _raise_problem(self, key: str, outcome: str, details: str) -> None:
+        """Raise the repair issue; log an error unless it is already open."""
+        if self.problem is None or (self.problem["key"], self.problem["outcome"]) != (
+            key,
+            outcome,
+        ):
+            _LOGGER.error(
+                "%s: %s (%s): %s",
+                self.entry.title,
+                key.replace("_", " "),
+                outcome,
+                details,
+            )
+        self.problem = {"key": key, "outcome": outcome, "details": details}
         ir.async_create_issue(
             self.hass,
             DOMAIN,
             self.issue_id,
             is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
+            severity=ir.IssueSeverity.ERROR,
             translation_key=key,
             translation_placeholders={
                 "name": self.entry.title,
@@ -450,6 +486,16 @@ class GrundfosControl:
                 "details": details,
             },
         )
+        self._notify()
+
+    def _resolve(self, *keys: str) -> None:
+        """Close the open problem, if it is one of ``keys`` (or any, with none)."""
+        if self.problem is None or (keys and self.problem["key"] not in keys):
+            return
+        _LOGGER.info("%s: %s resolved", self.entry.title, self.problem["key"])
+        self.problem = None
+        ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+        self._notify()
 
 
 def _time(value: str | None) -> datetime | None:

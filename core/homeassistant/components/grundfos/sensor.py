@@ -12,7 +12,6 @@ from typing import Any
 
 from grundfos_modbus import (
     AlarmCode,
-    ClearOutcome,
     ControlMode,
     ControlSource,
     FlowEstimationState,
@@ -46,7 +45,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
-from .control import RESULTS, GrundfosControl
+from .control import CLEAR_RESULTS, RESULTS, GrundfosControl
 from .coordinator import GrundfosConfigEntry
 from .entity import GrundfosControlEntity, GrundfosEntity, GrundfosEntityDescription
 
@@ -466,7 +465,7 @@ CONTROL_SENSOR_DESCRIPTIONS: tuple[GrundfosControlSensorDescription, ...] = (
         translation_key="copy_flag_clear",
         device_class=SensorDeviceClass.ENUM,
         entity_category=_DIAGNOSTIC,
-        options=[str(outcome) for outcome in ClearOutcome],
+        options=CLEAR_RESULTS,
         value_fn=lambda c: c.copy_clear,
         at_fn=lambda c: c.copy_clear_at,
         details_fn=lambda c: c.copy_clear_details,

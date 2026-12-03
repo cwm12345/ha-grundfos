@@ -97,9 +97,9 @@ panel. They don't take the pump into remote control and leave it there.
   local, then checks the pump reads them back. It takes about half a minute.
 - **What it won't do:** touch a pump that's in remote (something else is
   driving it over Modbus), or write with the Modbus watchdog on. Those, and
-  any check that fails, leave the change queued, set **Last store result**
-  and raise a repair issue. It's tried again at the next power-up, and every
-  10 minutes while the pump stays on.
+  any check that fails, leave the change queued and set **Last store result**.
+  It's tried again at the next power-up, and every 10 minutes while the pump
+  stays on.
 - **On/off stays as it is.** The copy includes on/off, so the store sends the
   pump's own: a running pump stays running and a stopped one is stored
   stopped.
@@ -114,6 +114,12 @@ panel. They don't take the pump into remote control and leave it there.
   range (for a MAGNA3: of head in the pressure modes, of flow in constant
   flow), so the same head is a different percentage in each mode. Changing the
   mode brings back the setpoint last seen or chosen for that mode.
+- **Failures are errors.** None of this should fail, so a store, check or
+  flag clear that does logs an error, raises a repair issue and turns on
+  **Stored setting problem**, until a later try works. A store or clear cut
+  off once (the pump can lose power part way) is only a warning; a second
+  cut-off in a row is a problem. An open problem is raised again after a
+  restart.
 - A MAGNA3 reports a stored constant pressure as constant head; the select
   shows it as constant pressure.
 
@@ -135,8 +141,23 @@ automation:
                else 'constant_pressure' }}
 ```
 
-Watch **Last store result** (`sensor.magna3_last_store_result`) to be told
-when a store fails.
+To be told when something fails, notify on **Stored setting problem**:
+
+```yaml
+automation:
+  - alias: "Pump: stored setting problem"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.magna3_stored_setting_problem
+        to: "on"
+    actions:
+      - action: notify.notify
+        data:
+          message: >-
+            {{ state_attr(trigger.entity_id, 'key') }}
+            ({{ state_attr(trigger.entity_id, 'outcome') }}):
+            {{ state_attr(trigger.entity_id, 'details') }}
+```
 
 ## Up front
 

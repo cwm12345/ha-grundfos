@@ -3,6 +3,7 @@
 # Written by Claude, guided by Chris.
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
 from modbus_connection import ModbusTimeoutError
@@ -47,6 +48,7 @@ PENDING = "binary_sensor.magna3_setting_change_pending"
 COPY_FLAG = "binary_sensor.magna3_copytolocal_flag"
 RESULT = "sensor.magna3_last_store_result"
 CLEAR = "sensor.magna3_copytolocal_flag_clear"
+PROBLEM = "binary_sensor.magna3_stored_setting_problem"
 FLOW = "sensor.magna3_flow"
 
 
@@ -105,6 +107,12 @@ def _state(hass: HomeAssistant, entity_id: str) -> str:
     return hass.states.get(entity_id).state
 
 
+def _issue(
+    issue_registry: ir.IssueRegistry, entry: MockConfigEntry
+) -> ir.IssueEntry | None:
+    return issue_registry.async_get_issue(DOMAIN, f"stored_setting_{entry.entry_id}")
+
+
 async def test_controls_show_the_pump_setting(
     hass: HomeAssistant, magna3: Magna3, init_integration: MockConfigEntry
 ) -> None:
@@ -115,6 +123,7 @@ async def test_controls_show_the_pump_setting(
     assert _state(hass, COPY_FLAG) == STATE_OFF
     assert _state(hass, RESULT) == STATE_UNKNOWN
     assert _state(hass, CLEAR) == STATE_UNKNOWN
+    assert _state(hass, PROBLEM) == STATE_OFF
     assert hass.states.get(MODE).attributes["pending"] is False
 
 
@@ -183,14 +192,23 @@ async def test_a_flag_that_does_not_clear_is_tried_again(
     magna3: Magna3,
     init_integration: MockConfigEntry,
     freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A flag still latched after the clear gets another go 10 minutes later."""
+    """A flag still latched after the clear is a problem, tried again later."""
     magna3.clear_works = False
     await _select(hass, "constant_pressure")
     await _wait(hass, freezer, 6)
     assert _state(hass, RESULT) == "stored"
     assert _state(hass, CLEAR) == "still_set"
     assert magna3.copy_bit
+    issue = _issue(ir.async_get(hass), init_integration)
+    assert issue.translation_key == "copy_flag_clear_failed"
+    assert issue.severity is ir.IssueSeverity.ERROR
+    assert issue.translation_placeholders["outcome"] == "still_set"
+    assert _state(hass, PROBLEM) == STATE_ON
+    assert hass.states.get(PROBLEM).attributes["key"] == "copy_flag_clear_failed"
+    assert "ERROR" in caplog.text
+    assert "copy flag clear failed (still_set)" in caplog.text
 
     magna3.clear_works = True
     magna3.writes.clear()
@@ -201,6 +219,38 @@ async def test_a_flag_that_does_not_clear_is_tried_again(
     assert _state(hass, CLEAR) == "cleared"
     assert not magna3.copy_bit
     assert magna3.control_writes == [3, 0]
+    assert not _issue(ir.async_get(hass), init_integration)
+    assert _state(hass, PROBLEM) == STATE_OFF
+
+
+async def test_a_clear_cut_off_twice_is_a_problem(
+    hass: HomeAssistant,
+    magna3: Magna3,
+    init_integration: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """One cut-off clear is tried again quietly; a second in a row is a problem."""
+    device = init_integration.runtime_data.device
+    with patch.object(
+        device, "async_clear_copy_to_local", side_effect=ModbusTimeoutError()
+    ):
+        await _select(hass, "constant_pressure")
+        await _wait(hass, freezer, 6)
+        assert _state(hass, RESULT) == "stored"
+        assert _state(hass, CLEAR) == "interrupted"
+        assert not _issue(issue_registry, init_integration)
+
+        await _wait(hass, freezer, 600)
+        assert _state(hass, CLEAR) == "interrupted"
+        assert _issue(issue_registry, init_integration).translation_key == (
+            "copy_flag_clear_failed"
+        )
+        assert _state(hass, PROBLEM) == STATE_ON
+
+    await _wait(hass, freezer, 600)
+    assert _state(hass, CLEAR) == "cleared"
+    assert not _issue(issue_registry, init_integration)
 
 
 async def test_choosing_the_same_mode_again_still_clears_the_flag(
@@ -295,12 +345,11 @@ async def test_never_takes_over_a_pump_in_remote(
     assert magna3.writes == []
     assert _state(hass, RESULT) == "pump_in_remote"
     assert _state(hass, PENDING) == STATE_ON
-    issue = issue_registry.async_get_issue(
-        DOMAIN, f"stored_setting_{init_integration.entry_id}"
-    )
+    issue = _issue(issue_registry, init_integration)
     assert issue is not None
     assert issue.translation_key == "store_failed"
     assert issue.translation_placeholders["outcome"] == "pump_in_remote"
+    assert _state(hass, PROBLEM) == STATE_ON
 
     await _poll(hass, freezer)
     await _wait(hass, freezer, 600)  # tried again: read, still in remote
@@ -312,9 +361,8 @@ async def test_never_takes_over_a_pump_in_remote(
     await _wait(hass, freezer, 600)
     assert _state(hass, RESULT) == "stored"
     assert _state(hass, PENDING) == STATE_OFF
-    assert not issue_registry.async_get_issue(
-        DOMAIN, f"stored_setting_{init_integration.entry_id}"
-    )
+    assert not _issue(issue_registry, init_integration)
+    assert _state(hass, PROBLEM) == STATE_OFF
 
 
 async def test_a_failed_check_hands_back_and_raises_an_issue(
@@ -365,6 +413,31 @@ async def test_power_lost_part_way(
     assert _state(hass, RESULT) == "stored"
 
 
+async def test_a_store_cut_off_twice_is_a_problem(
+    hass: HomeAssistant,
+    magna3: Magna3,
+    init_integration: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """A second cut-off in a row isn't the pump losing power: it's a problem."""
+    magna3.unit.fail_write(100, ModbusTimeoutError())
+    await _select(hass, "constant_pressure")
+    await _wait(hass, freezer, 6)
+    assert not _issue(issue_registry, init_integration)
+
+    await _wait(hass, freezer, 600)
+    assert _state(hass, RESULT) == "interrupted"
+    issue = _issue(issue_registry, init_integration)
+    assert issue.translation_key == "store_failed"
+    assert issue.translation_placeholders["outcome"] == "interrupted"
+
+    magna3.unit.fail_write(100, None)
+    await _wait(hass, freezer, 600)
+    assert _state(hass, RESULT) == "stored"
+    assert not _issue(issue_registry, init_integration)
+
+
 async def test_a_setting_that_does_not_hold(
     hass: HomeAssistant,
     magna3: Magna3,
@@ -408,6 +481,32 @@ async def test_a_queued_change_survives_a_restart(
 
     assert magna3.local == (3, 6380)
     assert _state(hass, RESULT) == "stored"
+
+
+async def test_an_open_problem_survives_a_restart(
+    hass: HomeAssistant,
+    magna3: Magna3,
+    init_integration: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """Repair issues don't outlast a restart, so an open one is raised again."""
+    magna3.copy_sets = False
+    await _select(hass, "constant_pressure")
+    await _wait(hass, freezer, 6)
+    await _power_off(hass, freezer, magna3)
+
+    await hass.config_entries.async_unload(init_integration.entry_id)
+    await hass.async_block_till_done()
+    ir.async_delete_issue(hass, DOMAIN, f"stored_setting_{init_integration.entry_id}")
+    magna3.unit.fail_requests(None)
+    await hass.config_entries.async_setup(init_integration.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    issue = _issue(issue_registry, init_integration)
+    assert issue.translation_key == "store_failed"
+    assert issue.translation_placeholders["outcome"] == "copy_not_set"
+    assert _state(hass, PROBLEM) == STATE_ON
 
 
 async def test_no_mode_known(
@@ -454,12 +553,15 @@ async def test_removing_the_entry_forgets_the_queue(
     init_integration: MockConfigEntry,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Removing the pump removes its stored queue."""
-    await _power_off(hass, freezer, magna3)
+    """Removing the pump removes its stored queue and its repair issue."""
+    magna3.copy_sets = False
     await _select(hass, "constant_pressure")
+    await _wait(hass, freezer, 6)
+    assert _issue(ir.async_get(hass), init_integration)
     key = f"{DOMAIN}.{init_integration.entry_id}"
     assert key in hass_storage
 
     await hass.config_entries.async_remove(init_integration.entry_id)
     await hass.async_block_till_done()
     assert key not in hass_storage
+    assert not _issue(ir.async_get(hass), init_integration)

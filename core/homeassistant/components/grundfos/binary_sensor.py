@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from grundfos_modbus import GrundfosPump, PumpStatus
 
@@ -73,6 +74,12 @@ STORE_PENDING = BinarySensorEntityDescription(
     entity_category=_DIAGNOSTIC,
 )
 
+STORE_PROBLEM = BinarySensorEntityDescription(
+    key="store_problem",
+    translation_key="store_problem",
+    device_class=_PROBLEM,
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -84,7 +91,12 @@ async def async_setup_entry(
         GrundfosBinarySensor(entry, description)
         for description in BINARY_SENSOR_DESCRIPTIONS
     )
-    async_add_entities([GrundfosStorePending(entry, STORE_PENDING)])
+    async_add_entities(
+        [
+            GrundfosStorePending(entry, STORE_PENDING),
+            GrundfosStoreProblem(entry, STORE_PROBLEM),
+        ]
+    )
 
 
 class GrundfosBinarySensor(GrundfosEntity, BinarySensorEntity):
@@ -105,3 +117,17 @@ class GrundfosStorePending(GrundfosControlEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         """On until the change is stored, or found already held."""
         return self.control.pending is not None
+
+
+class GrundfosStoreProblem(GrundfosControlEntity, BinarySensorEntity):
+    """Whether a store, its check or the CopyToLocal flag clear has failed."""
+
+    @property
+    def is_on(self) -> bool:
+        """On from a failure until a later try works, as the repair issue is."""
+        return self.control.problem is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Which problem, its outcome and what the pump read."""
+        return dict(self.control.problem or {})
