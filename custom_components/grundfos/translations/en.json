@@ -380,7 +380,6 @@
           "stored": "Stored",
           "already_held": "Already held",
           "pump_in_remote": "Refused: pump in remote",
-          "pump_stopped": "Refused: pump stopped",
           "watchdog_enabled": "Refused: Modbus watchdog on",
           "remote_not_taken": "Remote setting not taken",
           "copy_not_set": "CopyToLocal did not set",

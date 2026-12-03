@@ -97,9 +97,12 @@ panel. They don't take the pump into remote control and leave it there.
   local, then checks the pump reads them back. It takes about half a minute.
   Each power-up gets one try.
 - **What it won't do:** touch a pump that's in remote (something else is
-  driving it over Modbus), start a stopped pump, or write with the Modbus
-  watchdog on. Those, and any check that fails, leave the change queued for
-  the next power-up, set **Last store result**, and raise a repair issue.
+  driving it over Modbus), or write with the Modbus watchdog on. Those, and
+  any check that fails, leave the change queued for the next power-up, set
+  **Last store result**, and raise a repair issue.
+- **On/off stays as it is.** The copy includes on/off, so the store sends the
+  pump's own: a running pump stays running and a stopped one is stored
+  stopped.
 - **At the next power-up** it checks the setting held (a repair issue if it
   didn't) and clears the CopyToLocal flag a MAGNA3 can leave latched after a
   store (**CopyToLocal flag clear**).
