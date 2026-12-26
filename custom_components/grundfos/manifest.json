@@ -1,6 +1,9 @@
 {
   "domain": "grundfos",
   "name": "Grundfos",
+  "categories": [
+    "climate"
+  ],
   "codeowners": [],
   "config_flow": true,
   "dependencies": [
